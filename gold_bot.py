@@ -120,7 +120,7 @@ def get_isagha_21_via_gemini(fallback_sell: int, fallback_buy: int):
 
         client = genai.Client(api_key=GEMINI_API_KEY)
         prompt = (
-            'ابحث حصرياً في موقع آي صاغة باستخدام site:isagha.com عن أحدث سعر لجرام الذهب عيار 21 في مصر الآن '
+            'ابحث حصرياً في موقع الصاغة باستخدام site:isagha.com عن أحدث سعر لجرام الذهب عيار 21 في مصر الآن '
             '(سعر البيع وسعر الشراء من isagha.com فقط دون أي مواقع أخرى). '
             'أعد النتيجة بصيغة JSON فقط بدون أي نص إضافي أو markdown: '
             '{"g21_sell": 0, "g21_buy": 0}'
@@ -224,7 +224,7 @@ def generate_card(data: dict, output_path: str = "gold_card.png"):
     # ---- Egypt card (top) ----
     draw.rounded_rectangle([25, 94, 875, 464], radius=30, fill=CARD_LIGHT, outline=GOLD_ACCENT, width=4)
     draw.rounded_rectangle([200, 108, 700, 166], radius=20, fill=EMERALD_DARK)
-    draw_centered_text(draw, [200, 110, 700, 164], reshape_ar("مصر | عيار 21 (آي صاغة)"), f_sec_title, TEXT_GOLD)
+    draw_centered_text(draw, [200, 110, 700, 164], reshape_ar("مصر | عيار 21 (الصاغة)"), f_sec_title, TEXT_GOLD)
     draw_centered_text(draw, [50, 176, 850, 330], f"{data['sagha_21_sell']}", f_big_21, EMERALD_DARK)
     draw.rounded_rectangle([55, 346, 435, 442], radius=22, fill=EMERALD_DARK)
     draw_centered_text(draw, [55, 350, 435, 438], reshape_ar(f"بيع: {data['sagha_21_sell']} ج"), f_sub_box, TEXT_GOLD)
@@ -283,7 +283,7 @@ def send_photo_to_channel(image_path: str, data: dict):
     gap_val = data["gap_egp"]
     gap_str = f"{gap_val:+d}" if gap_val != 0 else "0"
     caption = (
-        f"💰 مصر عيار 21 (آي صاغة): بيع {data['sagha_21_sell']} | شراء {data['sagha_21_buy']} ج.م\n"
+        f"💰 مصر عيار 21 (الصاغة): بيع {data['sagha_21_sell']} | شراء {data['sagha_21_buy']} ج.م\n"
         f"🌍 عالمي: الأونصة ${data['xau_usd']:,.2f} | عيار 21 {data['global_21_sell']} ج.م\n"
         f"📊 الفجوة {gap_str} ج.م | 💵 {data['usd_egp']:.2f}\n"
         f"⏰ {now} | @Goldsnowchennel"
@@ -303,7 +303,217 @@ def send_photo_to_channel(image_path: str, data: dict):
         raise SystemExit("Telegram rejected the post")
 
 
+# ==================== 30-day price chart ====================
+
+HISTORY_FILE = "history.json"
+CHART_DAYS = 30
+
+
+def load_history():
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            return [p for p in data if isinstance(p, dict) and "t" in p and "price" in p]
+    except Exception as e:
+        print(f"[History] starting fresh: {repr(e)}")
+    return []
+
+
+def save_history(history):
+    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(history, f, ensure_ascii=False)
+
+
+def fetch_daily_backfill(usd_egp, gap_egp):
+    """Daily global 21K prices in EGP (Yahoo Finance gold closes x bank rate + current gap).
+    Used to fill the days before the bot started recording real prices."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    for symbol in ("GC=F", "XAUUSD=X"):
+        try:
+            url = (
+                "https://query1.finance.yahoo.com/v8/finance/chart/"
+                f"{symbol}?range=1mo&interval=1d"
+            )
+            r = requests.get(url, headers=headers, timeout=15)
+            r.raise_for_status()
+            res = r.json()["chart"]["result"][0]
+            stamps = res.get("timestamp") or []
+            closes = res["indicators"]["quote"][0]["close"]
+            points = []
+            for ts, close in zip(stamps, closes):
+                if close is None:
+                    continue
+                d = datetime.fromtimestamp(ts, tz=timezone.utc)
+                price = round((float(close) / OUNCE_GRAMS) * usd_egp * (21 / 24) + gap_egp)
+                points.append({"t": d.isoformat(), "price": price})
+            if points:
+                print(f"[Backfill] {len(points)} daily points from Yahoo {symbol}")
+                return points
+        except Exception as e:
+            print(f"[Backfill] Yahoo {symbol} failed: {repr(e)}")
+    return []
+
+
+def build_series(history, backfill):
+    hist = sorted(history, key=lambda p: p["t"])
+    if hist:
+        first_real = datetime.fromisoformat(hist[0]["t"])
+        merged = [p for p in backfill if datetime.fromisoformat(p["t"]) < first_real] + hist
+    else:
+        merged = backfill
+    cutoff = datetime.now(timezone.utc) - timedelta(days=CHART_DAYS)
+    merged = [p for p in merged if datetime.fromisoformat(p["t"]) >= cutoff]
+    return [(datetime.fromisoformat(p["t"]), int(p["price"])) for p in merged]
+
+
+def _lerp(a, b, f):
+    return a + (b - a) * f
+
+
+def _delta_color(v):
+    if v > 0:
+        return (14, 122, 60)
+    if v < 0:
+        return (178, 34, 34)
+    return (110, 110, 110)
+
+
+def _delta_text(v):
+    if v > 0:
+        return f"+{v} ج"
+    if v < 0:
+        return f"{v} ج"
+    return "0 ج"
+
+
+def generate_chart(series, delta_last, output_path="gold_chart.png"):
+    W, H = 1000, 880
+    img = Image.new("RGB", (W, H), BG_COLOR)
+    draw = ImageDraw.Draw(img)
+
+    cairo_tz = timezone(timedelta(hours=2))
+    time_str = datetime.now(cairo_tz).strftime("%I:%M %p")
+
+    f_badge = load_font(22, bold=True)
+    f_title = load_font(30, bold=True)
+    f_delta = load_font(96, bold=True)
+    f_sub = load_font(24, bold=True)
+    f_axis = load_font(19, bold=True)
+    f_month = load_font(54, bold=True)
+    f_footer = load_font(24, bold=True)
+
+    # header
+    draw.rounded_rectangle([25, 22, 975, 84], radius=22, fill=EMERALD_DARK)
+    draw.text((46, 38), "GOLD SNOW LIVE", font=f_badge, fill=TEXT_GOLD)
+    draw_centered_text(draw, [250, 28, 750, 78], reshape_ar("حركة عيار 21 في مصر | آخر 30 يوم"), f_title, TEXT_LIGHT)
+    draw.text((855, 38), time_str, font=f_badge, fill=TEXT_LIGHT)
+
+    prices = [p for _, p in series]
+    month_delta = prices[-1] - prices[0]
+    month_pct = (month_delta / prices[0]) * 100 if prices[0] else 0
+
+    # delta panel: right = change since last chart image, left = change over the month
+    draw.rounded_rectangle([25, 100, 975, 292], radius=28, fill=CARD_LIGHT, outline=GOLD_ACCENT, width=4)
+    draw_centered_text(draw, [505, 108, 965, 230], _delta_text(delta_last), f_delta, _delta_color(delta_last))
+    draw_centered_text(draw, [505, 234, 965, 284], reshape_ar("التغير من آخر صورة"), f_sub, TEXT_DARK)
+    draw_centered_text(draw, [35, 116, 495, 208], _delta_text(month_delta), f_month, _delta_color(month_delta))
+    draw_centered_text(draw, [35, 212, 495, 248], f"{month_pct:+.1f}%", f_sub, _delta_color(month_delta))
+    draw_centered_text(draw, [35, 252, 495, 288], reshape_ar("التغير خلال الشهر"), f_sub, TEXT_DARK)
+
+    # plot card
+    draw.rounded_rectangle([25, 308, 975, 812], radius=28, fill=CARD_LIGHT, outline=EMERALD_DARK, width=3)
+
+    px1, py1, px2, py2 = 95, 350, 940, 750
+    pmin, pmax = min(prices), max(prices)
+    pad = max((pmax - pmin) * 0.12, 5)
+    pmin, pmax = pmin - pad, pmax + pad
+
+    def xy(i, price):
+        x = _lerp(px1, px2, i / max(len(prices) - 1, 1))
+        y = _lerp(py2, py1, (price - pmin) / (pmax - pmin))
+        return x, y
+
+    grid_color = (214, 208, 196)
+    for g in range(5):
+        frac = g / 4
+        gy = _lerp(py2, py1, frac)
+        gv = round(_lerp(pmin, pmax, frac))
+        draw.line([(px1, gy), (px2, gy)], fill=grid_color, width=2)
+        draw.text((px1 - 78, gy - 12), f"{gv}", font=f_axis, fill=TEXT_DARK)
+
+    pts = [xy(i, p) for i, p in enumerate(prices)]
+    draw.polygon(pts + [(px2, py2), (px1, py2)], fill=(233, 219, 178))
+    draw.line([(px1, py2), (px2, py2)], fill=EMERALD_DARK, width=3)
+    draw.line(pts, fill=EMERALD_DARK, width=5, joint="curve")
+
+    n = len(series)
+    for frac in (0, 0.25, 0.5, 0.75, 1):
+        i = min(int(round(frac * (n - 1))), n - 1)
+        d = series[i][0].astimezone(cairo_tz).strftime("%d/%m")
+        lx = _lerp(px1, px2, frac)
+        draw_centered_text(draw, [lx - 45, py2 + 10, lx + 45, py2 + 42], d, f_axis, TEXT_DARK)
+
+    lx, ly = pts[-1]
+    draw.ellipse([lx - 11, ly - 11, lx + 11, ly + 11], fill=GOLD_ACCENT, outline=TEXT_LIGHT, width=3)
+    draw_centered_text(draw, [lx - 130, ly - 56, lx - 10, ly - 20], f"{prices[-1]}", f_sub, EMERALD_DARK)
+
+    draw_centered_text(draw, [50, 826, 950, 872], reshape_ar("@Goldsnowchennel • أسعار عيار 21 بالجنيه المصري"), f_footer, TEXT_DARK)
+
+    img.save(output_path)
+    return output_path
+
+
+def send_chart_to_channel(image_path, delta_last, series):
+    prices = [p for _, p in series]
+    month_delta = prices[-1] - prices[0]
+
+    def fmt(v):
+        return f"{v:+d}" if v != 0 else "0"
+
+    caption = (
+        "📈 حركة عيار 21 في مصر | آخر 30 يوم\n"
+        f"التغير من آخر صورة: {fmt(delta_last)} ج\n"
+        f"التغير خلال الشهر: {fmt(month_delta)} ج\n"
+        "@Goldsnowchennel"
+    )
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    with open(image_path, "rb") as photo_file:
+        res = requests.post(
+            url,
+            data={"chat_id": CHANNEL_ID, "caption": caption},
+            files={"photo": photo_file},
+            timeout=20,
+        )
+    print(res.text)
+    res.raise_for_status()
+
+
 if __name__ == "__main__":
     market_data = build_market_data()
     card_path = generate_card(market_data)
     send_photo_to_channel(card_path, market_data)
+
+    # 30-day chart, posted right after the price card; a chart failure never blocks the price post
+    try:
+        history = load_history()
+        now_utc = datetime.now(timezone.utc)
+        if history:
+            prev = max(history, key=lambda p: p["t"])
+            delta_last = market_data["sagha_21_sell"] - int(prev["price"])
+        else:
+            delta_last = 0
+        history.append({"t": now_utc.isoformat(), "price": market_data["sagha_21_sell"]})
+        cutoff = now_utc - timedelta(days=CHART_DAYS + 2)
+        history = [p for p in history if datetime.fromisoformat(p["t"]) >= cutoff]
+        save_history(history)
+
+        backfill = fetch_daily_backfill(market_data["usd_egp"], market_data["gap_egp"])
+        series = build_series(history, backfill)
+        if len(series) >= 2:
+            chart_path = generate_chart(series, delta_last)
+            send_chart_to_channel(chart_path, delta_last, series)
+        else:
+            print("[Chart] not enough data yet, skipped")
+    except Exception as e:
+        print(f"[Chart Error] skipped: {repr(e)}")
